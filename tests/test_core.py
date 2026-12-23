@@ -10,15 +10,76 @@ from src.football_ai.ingestion import (import_clubs, import_lineups, import_matc
     import_substitutions, record_match_data_error)
 from src.football_ai.models.legacy_bundesliga import poisson_kans, voorspel
 from src.football_ai.providers.thestatsapi import ProviderError, TheStatsAPI
+from src.football_ai.providers.openligadb import OpenLigaDB, OpenLigaDBError
 from src.football_ai.repositories.database import backup_database, connect, initialize_database
 from src.football_ai.repositories.analytics import (analytics_overview, club_detail, club_list,
     dashboard_summary, data_center, match_detail, match_list, player_detail, player_list, seasons)
 from src.football_ai.validation import validate_match
+from src.football_ai.services.openligadb_import import import_openligadb_season
 
 ROOT = Path(__file__).resolve().parents[1]
 
 
 class CoreTests(unittest.TestCase):
+    def test_openligadb_uses_backoff_for_transient_http_errors(self):
+        responses=[(429,b"{}"),(503,b"{}"),(200,b"[]")]
+        sleeps=[]
+        def transport(*args): return responses.pop(0)
+        client=OpenLigaDB(transport=transport,sleep=sleeps.append)
+        self.assertEqual(client.leagues_for_year(2025),[])
+        self.assertEqual(sleeps,[1,2])
+        with self.assertRaises(OpenLigaDBError):
+            OpenLigaDB(transport=lambda *args:(404,b"{}"),sleep=lambda _:None).matches(2025)
+
+    def test_openligadb_import_is_idempotent_and_preserves_missing_fields(self):
+        class FakeOpenLiga:
+            calls = 0
+            def matches(self, year):
+                self.calls += 1
+                return [
+                    {"matchID": 9001, "leagueName": "1. Fußball-Bundesliga 2025/2026", "matchDateTimeUTC": "2025-08-22T18:30:00Z",
+                     "matchIsFinished": True, "team1": {"teamId": 10, "teamName": "Club A"}, "team2": {"teamId": 20, "teamName": "Club B"},
+                     "matchResults": [{"resultTypeKind": "After90Minutes", "pointsTeam1": 0, "pointsTeam2": 0}],
+                     "goals": [{"goalID": 71, "goalGetterID": 100, "goalGetterName": "Player A", "scoringTeamId": 10, "matchMinute": 40}]},
+                    {"matchID": 9002, "leagueName": "1. Fußball-Bundesliga 2025/2026", "matchDateTimeUTC": "2025-08-23T18:30:00Z",
+                     "matchIsFinished": False, "team1": {"teamId": 20, "teamName": "Club B"}, "team2": {"teamId": 30, "teamName": "Club C"},
+                     "matchResults": [], "goals": []},
+                ]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "openliga.sqlite3"
+            initialize_database(path)
+            client = FakeOpenLiga()
+            with connect(path) as con:
+                first = import_openligadb_season(con, 2025, client)
+                second = import_openligadb_season(con, 2025, client, force=True)
+                third = import_openligadb_season(con, 2025, client)
+                self.assertEqual((first["fetched"], first["inserted"], first["goal_events"]), (2, 2, 1))
+                self.assertEqual((second["inserted"], second["updated"]), (0, 2))
+                self.assertTrue(third["skipped"])
+                self.assertEqual(client.calls,2)
+                self.assertEqual(con.execute("SELECT COUNT(*) FROM matches").fetchone()[0], 2)
+                self.assertEqual(con.execute("SELECT home_score,away_score,result FROM matches WHERE provider_match_id='9001'").fetchone()[:], (0, 0, "D"))
+                self.assertEqual(con.execute("SELECT home_score,away_score FROM matches WHERE provider_match_id='9002'").fetchone()[:], (None, None))
+                self.assertEqual(con.execute("SELECT COUNT(*) FROM goals_assists").fetchone()[0], 1)
+                self.assertEqual(con.execute("SELECT club_id FROM goals_assists").fetchone()[0], 1)
+                self.assertEqual(con.execute("SELECT COUNT(*) FROM players").fetchone()[0], 1)
+                coverage = con.execute("SELECT status FROM data_coverage WHERE data_type='lineups' AND scope_type='season'").fetchone()[0]
+                self.assertEqual(coverage, "not_available")
+                self.assertEqual(con.execute("SELECT COUNT(*) FROM import_runs WHERE status='completed'").fetchone()[0], 2)
+                self.assertEqual(dashboard_summary(con)["matches"], 2)
+                self.assertEqual(len(match_list(con)), 2)
+                self.assertEqual(player_list(con).iloc[0]["name"], "Player A")
+
+    def test_openligadb_failure_is_recorded_and_invalid_year_is_rejected(self):
+        class FailedSource:
+            def matches(self, year): raise RuntimeError("network unavailable")
+        with tempfile.TemporaryDirectory() as tmp:
+            path=Path(tmp)/"failed.sqlite3"; initialize_database(path)
+            with connect(path) as con:
+                with self.assertRaises(RuntimeError): import_openligadb_season(con, 2025, FailedSource())
+                self.assertEqual(con.execute("SELECT status FROM import_runs").fetchone()[0],"failed")
+                with self.assertRaises(ValueError): import_openligadb_season(con, 1900, FailedSource())
+
     def test_analytics_queries_filters_and_database_center(self):
         with tempfile.TemporaryDirectory() as tmp:
             path=Path(tmp)/"analytics.sqlite3"; initialize_database(path)

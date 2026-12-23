@@ -217,7 +217,7 @@ with c2:
     away_options = [t for t in teams if t != home_team]
     away_team = st.selectbox("Uitploeg", away_options, index=0 if away_options else None)
 
-if st.button("⚽ Voorspel wedstrijd", type="primary", use_container_width=True):
+if st.button("⚽ Voorspel wedstrijd", type="primary", width="stretch"):
     hs = recent_summary(history, home_team, league_choice, "home")
     as_ = recent_summary(history, away_team, league_choice, "away")
     hall = recent_summary(history, home_team, league_choice)
@@ -258,7 +258,7 @@ if st.button("⚽ Voorspel wedstrijd", type="primary", use_container_width=True)
         {"Team": home_team, "Goals voor per wedstrijd": round(hall[0], 2), "Goals tegen": round(hall[1], 2), "Punten per wedstrijd": round(hall[2], 2)},
         {"Team": away_team, "Goals voor per wedstrijd": round(aall[0], 2), "Goals tegen": round(aall[1], 2), "Punten per wedstrijd": round(aall[2], 2)},
     ])
-    st.dataframe(form, hide_index=True, use_container_width=True)
+    st.dataframe(form, hide_index=True, width="stretch")
 
 with st.expander("Over het model en de gegevens"):
     st.write("""
@@ -272,3 +272,4 @@ with st.expander("Over het model en de gegevens"):
     """)
 
 st.caption("Football Predictor AI • gratis prototype • gemaakt met Python en Streamlit")
+

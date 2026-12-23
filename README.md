@@ -34,7 +34,7 @@ streamlit run bundesliga_app.py
 - **Clubs:** filter en open historie, goals voor/tegen binnen de gekozen periode en spelers die aan de club zijn gekoppeld.
 - **Spelers:** zoek spelers, filter seizoensstatistieken en bekijk minuten, goals, assists en wedstrijdhistorie waar die gegevens bestaan.
 - **Statistieken:** goals per club, seizoenstotalen, uitslagen en beschikbare spelersstatistieken.
-- **Datacentrum:** aantallen per seizoen, coverage-statussen, importruns en ongeldige records. De knop voor lokale controle start geen API-download.
+- **Datacentrum:** aantallen per seizoen, coverage-statussen, importruns en fouten. De gebruiker kan hier expliciet één Bundesliga-seizoen via OpenLigaDB ophalen; de app downloadt niets automatisch bij starten.
 - **Voorspelling:** gebruikt de behouden bestaande functies `bouw_model()`, `poisson_kans()` en `voorspel()`.
 
 De huisstijl gebruikt lokale CSS en standaard Streamlit-componenten. Logo’s en profielbeelden zijn niet getoond omdat gebruiksrechten niet zijn bevestigd. De layout past zich aan smallere schermen aan; tabellen kunnen horizontaal scrollen.
@@ -44,7 +44,8 @@ De huisstijl gebruikt lokale CSS en standaard Streamlit-componenten. Logo’s en
 ```text
 bundesliga_app.py                 Streamlit-hoofdapp en schermrouting
 src/football_ai/ingestion.py      Idempotente import- en validatie-opslag
-src/football_ai/providers/        TheStatsAPI read-only client
+src/football_ai/providers/        OpenLigaDB- en TheStatsAPI-clients
+src/football_ai/services/        Expliciete, idempotente OpenLigaDB-seizoensimport
 src/football_ai/repositories/     SQLite- en analyticsquery’s
 src/football_ai/models/           Behouden legacy-voorspellingsberekeningen
 migrations/                       Opeenvolgende SQLite-schemawijzigingen
@@ -54,17 +55,25 @@ data/                             Lokale SQLite-database
 
 ## Database
 
-`migrations/001_initial.sql` maakt provider, competitie, seizoen, club, speler, wedstrijd, opstelling, spelersstatistieken, goal-/assist-events, wissels, wedstrijdstatistieken, coverage, importruns en quarantaine aan. `002_detailed_import.sql` voegt seizoenswaarnemingen, timeline-events en wedstrijdgoals/-assists per speler toe.
+`migrations/001_initial.sql` maakt provider, competitie, seizoen, club, speler, wedstrijd, opstelling, spelersstatistieken, goal-/assist-events, wissels, wedstrijdstatistieken, coverage, importruns en quarantaine aan. `002_detailed_import.sql` voegt seizoenswaarnemingen en timeline-events toe; `004_goal_club.sql` koppelt doelpunten aan de bronclub.
 
-Provider-ID’s worden als tekst bewaard. Unieke constraints ondersteunen herhaalde imports. `NULL` blijft onderscheiden van nul. De querylaag gebruikt parameters voor zoek- en filterwaarden. De applicatie haalt bij openen geen externe gegevens op.
+Provider-ID’s worden als tekst bewaard. Unieke constraints ondersteunen herhaalde imports. `NULL` blijft onderscheiden van nul. De querylaag gebruikt parameters voor zoek- en filterwaarden. De applicatie haalt bij openen geen externe gegevens op. Een herhaalde OpenLigaDB-import wordt zes uur hergebruikt; een expliciete verversing kan in Datacentrum worden aangevinkt.
+
+## Echte data importeren
+
+Open **Datacentrum**, kies een Bundesliga-seizoen-startjaar en klik **Importeer Bundesliga**. Dit maakt één GET-verzoek naar OpenLigaDB voor die jaargang. Importeren is opt-in; het dashboard doet geen downloads op de achtergrond. Fixtures en uitslagen worden op provider-ID bijgewerkt in plaats van gedupliceerd. Beschikbare goal events worden opgeslagen; spelers verschijnen alleen wanneer ze als doelpuntenmaker in de bron voorkomen. Het Datacentrum registreert ontbrekende opstellingen, minuten, assists en uitgebreide statistieken expliciet als niet beschikbaar.
+
+OpenLigaDB publiceert de sportdata onder **ODbL 1.0**, ook voor commercieel gebruik, met verplichte bronvermelding. Bij publieke herdistributie van een gewijzigde database geldt share-alike. De API is momenteel gratis en zonder registratie; de aanbieder vraagt om weinig verzoeken, lokaal cachen en exponentiële backoff bij storingen. De data is community-invoer zonder volledigheids- of nauwkeurigheidsgarantie. Clubnamen, logo’s en externe afbeeldingen vallen niet onder de ODbL; deze app laadt geen logo’s. Bronvermelding staat in Datacentrum.
+
+De geïmporteerde spelers zijn uitsluitend geobserveerde doelpuntenmakers, geen complete historische selecties. OpenLigaDB levert hier geen volledige spelersprofielen, basisspelers, bank, wissels, minuten, assists of uitgebreide team-/wedstrijdstatistieken. Geen ontbrekend veld wordt als nul ingevuld.
 
 ## API-configuratie en dekking
 
 TheStatsAPI-verkeer is standaard uitgeschakeld. Voor later gebruik kan lokaal `.env.example` worden gekopieerd naar `.env`; de client vereist `THESTATSAPI_ENABLED=true` en `THESTATSAPI_API_KEY`. Zet geheimen nooit in code, screenshots of Git.
 
-Er is in deze bouw geen echte API-key gebruikt en geen live verzoek gedaan. Synthetische waarden komen alleen in tests voor. De [TheStatsAPI Bundesliga-pagina](https://www.thestatsapi.com/football/league/bundesliga) claimt dekking over 30 seizoenen vanaf 1996 en spelerstatistieken, terwijl de [algemene coverage-pagina](https://www.thestatsapi.com/coverage) voor de Bundesliga een andere seizoensdiepte laat zien. Daarom zijn de exacte seizoenen en velden per fixture nog niet als live dekking geverifieerd.
+TheStatsAPI is standaard uitgeschakeld. De officiële Bundesliga-pagina claimt 30 seizoenen vanaf 1996 en spelerstatistieken; de algemene coverage-pagina beschrijft voor grote competities tien jaar en geeft een afwijkende dekking. Dit is nog niet onafhankelijk per wedstrijd gecontroleerd.
 
-De gepubliceerde [TheStatsAPI-voorwaarden](https://www.thestatsapi.com/terms) stellen dat betaalde plannen commercieel gebruik in eigen apps toestaan en dat opgehaalde data na beëindiging bewaard mag worden voor eigen toepassingen, analyses en modellen. Ze verbieden onder meer doorverkoop of bulk-herpublicatie van ruwe data. Die voorwaarden geven geen afzonderlijke licentie voor clublogo’s, spelerbeelden of andere rechten van derden. De provider vermeldt ook dat API-gebruik een account vereist en dat gebruikers 18 jaar of de lokale meerderjarigheidsleeftijd moeten hebben. Er is geen account, proefperiode of abonnement geactiveerd; live dekking en app-specifieke rechten moeten vooraf bevestigd blijven.
+De [TheStatsAPI-voorwaarden](https://www.thestatsapi.com/terms) vereisen een account en minimaal 18 jaar (of lokale meerderjarigheid). De API is dus niet ingeschakeld of aangeroepen. Officiële prijzen beginnen volgens de Bundesliga-pagina bij $50 per maand. Betaalde plannen geven onder voorwaarden gebruik in eigen producten, maar verbieden ruwe bulk-herpublicatie en geven geen afzonderlijke logo-/beeldrechten.
 
 De gedocumenteerde teamselectie-route levert een huidige selectie en is geen bewijs voor historische rosters. `season_squad_observations` bevat daarom spelers die in geïmporteerde wedstrijddata zijn waargenomen, geen gegarandeerd volledige seizoensselectie. De timeline documenteert geen assist-naar-goal-koppeling of wissel-in/wissel-uit-paar; de UI leidt die informatie niet af.
 
@@ -88,8 +97,9 @@ python -c "from src.football_ai.repositories.database import backup_database; ba
 
 ## Bekende beperkingen
 
-- Zonder import blijft de interface leeg; er zijn geen fictieve Bundesliga-records ingebouwd.
-- De volledigheid van API-data is per seizoen en fixture nog niet live gecontroleerd.
+- De volledigheid van OpenLigaDB verschilt per seizoen; importaantallen zijn geen garantie op volledige dekking.
+- Een club bij een spelersprofiel kan een laatste historische waarneming zijn, geen actuele transferstatus.
+- TheStatsAPI-dekking en rechten zijn nog niet getest met een account of API-key.
 - Profielafbeeldingen en clublogo’s zijn niet opgenomen zolang rechten ontbreken.
 - Historische spelersselecties kunnen niet uit de gedocumenteerde huidige team-rosterroute worden afgeleid.
 - Voorspellingsberekeningen zijn behouden; nieuwe spelersstatistieken zijn niet aan het model toegevoegd.

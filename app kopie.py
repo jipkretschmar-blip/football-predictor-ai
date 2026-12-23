@@ -327,3 +327,4 @@ with st.expander("Over het model en de gegevens"):
     """)
 
 st.caption("Bundesliga Predictor AI • gratis prototype • gemaakt met Python en Streamlit")
+

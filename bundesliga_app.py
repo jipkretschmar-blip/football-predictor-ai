@@ -1,6 +1,7 @@
 """Professionele Streamlit-interface voor Bundesliga Football AI."""
 from pathlib import Path
 import sqlite3
+from datetime import date
 
 import pandas as pd
 import streamlit as st
@@ -12,6 +13,7 @@ from src.football_ai.repositories.analytics import (
     match_detail, match_list, player_detail, player_list, seasons,
 )
 from src.football_ai.models.legacy_bundesliga import bouw_model, poisson_kans, voorspel
+from src.football_ai.services.openligadb_import import import_openligadb_season
 
 ROOT = Path(__file__).resolve().parent
 st.set_page_config(page_title="Bundesliga Football AI", page_icon="⚽", layout="wide", initial_sidebar_state="expanded")
@@ -154,6 +156,7 @@ def _dashboard(summary, season_frame, matches):
     for col,label,value in zip(cols,["Seizoenen","Clubs","Spelers","Wedstrijden","Wedstrijdstatistieken"],
                                [summary["seasons"],summary["clubs"],summary["players"],summary["matches"],summary["match_stats"]]):
         col.metric(label, f"{value:,}")
+    st.caption("Speleraantallen zijn records die in brondata zijn waargenomen; ze betekenen geen volledige historische selecties.")
     left,right=st.columns([1.25,1])
     with left:
         st.markdown("### Seizoensoverzicht")
@@ -254,7 +257,7 @@ def main():
                 pchoice=_selected_label(squad,"id","name","Open spelersprofiel","club_player_open")
                 st.button("Open geselecteerde speler",key="club_player_button",on_click=_open_player,args=(pchoice,))
     elif page=="Spelers":
-        _headline("Spelersprofielen","Spelers","Wedstrijd- en seizoensgegevens die daadwerkelijk in de database staan.")
+        _headline("Spelersprofielen","Spelers","Spelers die in beschikbare brondata zijn waargenomen; de lijst is geen volledige Bundesliga-selectie.")
         c1,c2=st.columns([2,1]); q=c1.text_input("Zoek speler",key="player_search")
         sid=c2.selectbox("Seizoen",_season_choices(season_frame),format_func=lambda x:x[1],key="player_season_filter")[0]
         visible=_read(player_list,q or None)
@@ -292,11 +295,29 @@ def main():
             st.markdown("### Thuis- en uitresultaten")
             if not outcomes.empty and outcomes.notna().any(axis=None): st.bar_chart(outcomes.T.rename(columns={0:"Wedstrijden"}),height=260)
             else: _empty("Geen uitslagen beschikbaar.")
-        st.markdown("### Meeste goals"); _table(scorers.sort_values("goals",ascending=False).head(20) if not scorers.empty else scorers,"Geen spelersstatistieken beschikbaar.")
-        st.markdown("### Meeste assists"); _table(scorers.sort_values("assists",ascending=False).head(20) if not scorers.empty else scorers,"Geen spelersstatistieken beschikbaar.")
+        st.markdown("### Doelpuntenmakers"); _table(scorers.sort_values("goals",ascending=False).head(20) if not scorers.empty else scorers,"Geen doelpunt-events beschikbaar.")
+        st.caption("Bron: OpenLigaDB goal events. Assists en speelminuten zijn niet beschikbaar in deze bron en blijven leeg.")
+        st.markdown("### Assists"); _empty("OpenLigaDB levert geen assists; er worden daarom geen aantallen getoond.")
     elif page=="Datacentrum":
-        _headline("Datakwaliteit","Datacentrum","Dekning, importgeschiedenis en ontbrekende onderdelen. Vernieuwen controleert alleen de lokale database.")
-        if st.button("Lokale database opnieuw controleren",type="primary"):
+        _headline("Datakwaliteit","Datacentrum","Bekijk wat echt in de lokale database staat en importeer een Bundesliga-seizoen op verzoek.")
+        current_season_year = date.today().year if date.today().month >= 7 else date.today().year - 1
+        season_year = st.number_input("Seizoen-startjaar", min_value=1963, max_value=date.today().year,
+                                      value=current_season_year, step=1, key="openligadb_season_year")
+        season_year = int(season_year)
+        st.markdown(f"### Gratis OpenLigaDB-import · seizoen {season_year}/{str(season_year + 1)[-2:]}")
+        force_refresh = st.checkbox("Ververs ook als dit seizoen in de afgelopen zes uur al is opgehaald",key="openligadb_force_refresh")
+        st.caption("Eén expliciete download van fixtures, eindstanden en beschikbare doelpunt-events. Geen account, sleutel of betaalde API. Herhalen werkt als update en maakt geen dubbele wedstrijden; recente imports worden zes uur hergebruikt.")
+        if st.button(f"Importeer Bundesliga {season_year}/{str(season_year + 1)[-2:]}",type="primary",key="import_openligadb"):
+            try:
+                result = _read(import_openligadb_season, season_year, force=force_refresh)
+                if result.get("skipped"):
+                    st.info(f"De recente import van {result['last_import']} wordt hergebruikt. Schakel verversen in als je bewust opnieuw wilt ophalen.")
+                else:
+                    st.success(f"Import voltooid: {result['fetched']} wedstrijden opgehaald; {result['inserted']} nieuw, {result['updated']} bijgewerkt; {result['goal_events']} doelpunt-events.")
+                st.rerun()
+            except Exception as exc:
+                st.error(f"Import mislukt ({type(exc).__name__}): {exc}")
+        if st.button("Lokale database opnieuw controleren",key="refresh_local"):
             st.cache_data.clear(); initialize_database(DATABASE_PATH); st.success("Lokale database opnieuw geopend; er zijn geen API-downloads gestart."); st.rerun()
         season_rows,coverage,runs,invalid=_read(data_center)
         st.markdown("### Seizoensdekking"); _table(season_rows,"Nog geen seizoenen geïmporteerd.")
@@ -307,14 +328,15 @@ def main():
         with b: st.markdown("### Laatste imports"); _table(runs,"Geen importruns geregistreerd.")
         st.markdown("### Afgekeurde records en fouten"); _table(invalid,"Geen ongeldige records geregistreerd.")
         st.markdown("### Onderdelen zonder geverifieerde live dekking")
-        st.info("Bundesliga-dekking per wedstrijd en seizoen, historische spelersselecties en providerrechten moeten nog extern worden bevestigd. De app toont lokale gegevens zonder ze als compleet te bestempelen.")
+        st.info("OpenLigaDB dekt hier wedstrijdschema's, eindstanden en beschikbare doelpunt-events. De communitybron garandeert geen volledigheid. Volledige selecties, basisspelers, invallers, minuten, assists en uitgebreide team-/spelersstatistieken ontbreken.")
+        st.markdown("Bronvermelding: [Data from OpenLigaDB](https://www.openligadb.de), licensed under ODbL 1.0. Clublogo's en andere merkrechten vallen niet onder deze datalicentie.")
     else:
         _headline("Voorspelling","Wedstrijdanalyse","De bestaande Poisson-berekeningen zijn behouden. Uitkomsten zijn statistische schattingen.")
         model_matches=all_matches[(all_matches.status=="finished")&all_matches.home_score.notna()&all_matches.away_score.notna()].rename(columns={"kickoff_utc":"Date","home_name":"HomeTeam","away_name":"AwayTeam","home_score":"FTHG","away_score":"FTAG"})
         if model_matches.empty: _empty("Voorspellingen verschijnen zodra afgeronde wedstrijden met uitslag beschikbaar zijn.")
         else:
             teams=sorted(set(model_matches.HomeTeam)|set(model_matches.AwayTeam)); a,b=st.columns(2)
-            home=a.selectbox("Thuisclub",teams,key="prediction_home"); away=b.selectbox("Uitclub",teams,key="prediction_away")
+            home=a.selectbox("Thuisclub",teams,key="prediction_home"); away=b.selectbox("Uitclub",teams,index=1 if len(teams)>1 else 0,key="prediction_away")
             if home==away: st.warning("Kies twee verschillende clubs.")
             if st.button("Voorspel wedstrijd",type="primary",disabled=home==away):
                 avg_home,avg_away,team_stats=bouw_model(model_matches)

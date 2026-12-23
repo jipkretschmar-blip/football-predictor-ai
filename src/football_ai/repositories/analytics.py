@@ -62,9 +62,14 @@ def club_list(con, search=None):
 
 def player_list(con, search=None, club_id=None):
     term=f"%{search.strip()}%" if search and search.strip() else None
-    return _frame(con, """SELECT p.id,p.name,p.position,c.name AS club,p.current_club_id,
-      COUNT(DISTINCT pms.match_id) AS appearances,SUM(pms.minutes_played) AS minutes,
-      SUM(pms.goals) AS goals,SUM(pms.assists) AS assists
+    return _frame(con, """SELECT p.id,p.name,p.position,COALESCE(c.name,
+      (SELECT c2.name FROM season_squad_observations o2 JOIN clubs c2 ON c2.id=o2.club_id
+       WHERE o2.player_id=p.id ORDER BY o2.last_observed_at DESC LIMIT 1)) AS club,p.current_club_id,
+      CASE WHEN COUNT(DISTINCT pms.match_id)=0 THEN NULL ELSE COUNT(DISTINCT pms.match_id) END AS appearances,
+      SUM(pms.minutes_played) AS minutes,
+      COALESCE(SUM(pms.goals),(SELECT CASE WHEN COUNT(*)=0 THEN NULL ELSE SUM(CASE WHEN ga.event_type='own_goal' THEN 0 ELSE 1 END) END
+       FROM goals_assists ga WHERE ga.scorer_id=p.id)) AS goals,
+      SUM(pms.assists) AS assists
       FROM players p LEFT JOIN clubs c ON c.id=p.current_club_id
       LEFT JOIN player_match_stats pms ON pms.player_id=p.id
       WHERE (? IS NULL OR p.name LIKE ?) AND (? IS NULL OR p.current_club_id=?)
@@ -113,9 +118,10 @@ def match_detail(con, match_id):
       WHERE pms.match_id=? ORDER BY c.name,p.name""",(int(match_id),))
     stats=_frame(con,"""SELECT c.name AS club,ms.stat_type,ms.value,ms.availability FROM match_stats ms
       JOIN clubs c ON c.id=ms.club_id WHERE ms.match_id=? ORDER BY ms.stat_type,c.name""",(int(match_id),))
-    goals=_frame(con,"""SELECT ga.minute,ga.extra_minute,ga.event_type,ga.detail,p.name AS scorer,a.name AS assist,
+    goals=_frame(con,"""SELECT ga.minute,ga.extra_minute,ga.event_type,ga.detail,c.name AS club,p.name AS scorer,a.name AS assist,
       ga.assist_status FROM goals_assists ga LEFT JOIN players p ON p.id=ga.scorer_id
-      LEFT JOIN players a ON a.id=ga.assist_id WHERE ga.match_id=? ORDER BY ga.minute,ga.extra_minute""",(int(match_id),))
+      LEFT JOIN players a ON a.id=ga.assist_id LEFT JOIN clubs c ON c.id=ga.club_id
+      WHERE ga.match_id=? ORDER BY ga.minute,ga.extra_minute""",(int(match_id),))
     timeline=_frame(con,"""SELECT te.minute,te.extra_minute,te.period,te.event_type,c.name AS club,p.name AS player,te.var_decision
       FROM timeline_events te LEFT JOIN clubs c ON c.id=te.club_id LEFT JOIN players p ON p.id=te.player_id
       WHERE te.match_id=? ORDER BY te.minute,te.sequence""",(int(match_id),))
@@ -145,9 +151,23 @@ def analytics_overview(con, season_id=None, club_id=None):
     outcomes=_frame(con,"""SELECT SUM(CASE WHEN result='H' THEN 1 ELSE 0 END) AS home_wins,
       SUM(CASE WHEN result='D' THEN 1 ELSE 0 END) AS draws,SUM(CASE WHEN result='A' THEN 1 ELSE 0 END) AS away_wins
       FROM matches m"""+filt,args)
-    scorers=_frame(con,"""SELECT p.name AS player,c.name AS club,SUM(pms.goals) AS goals,SUM(pms.assists) AS assists,
-      SUM(pms.minutes_played) AS minutes FROM player_match_stats pms JOIN players p ON p.id=pms.player_id
-      LEFT JOIN clubs c ON c.id=pms.club_id JOIN matches m ON m.id=pms.match_id"""+filt+" GROUP BY p.id ORDER BY goals DESC,assists DESC LIMIT 20",args)
+    scorers=_frame(con,"""WITH provider_stats AS (
+        SELECT pms.player_id,SUM(pms.goals) AS goals,SUM(pms.assists) AS assists,SUM(pms.minutes_played) AS minutes,
+          MAX(pms.club_id) AS club_id FROM player_match_stats pms JOIN matches m ON m.id=pms.match_id
+        WHERE (? IS NULL OR m.season_id=?) AND (? IS NULL OR pms.club_id=?) GROUP BY pms.player_id
+      ), event_stats AS (
+        SELECT ga.scorer_id AS player_id,SUM(CASE WHEN ga.event_type='own_goal' THEN 0 ELSE 1 END) AS goals,
+          NULL AS assists,NULL AS minutes,
+          CASE WHEN COUNT(DISTINCT ga.club_id)=1 THEN MIN(ga.club_id) ELSE NULL END AS club_id
+        FROM goals_assists ga JOIN matches m ON m.id=ga.match_id
+        WHERE ga.scorer_id IS NOT NULL AND (? IS NULL OR m.season_id=?) AND (? IS NULL OR ga.club_id=?)
+        GROUP BY ga.scorer_id
+      ) SELECT p.name AS player,c.name AS club,COALESCE(ps.goals,es.goals) AS goals,ps.assists,ps.minutes
+        FROM players p LEFT JOIN provider_stats ps ON ps.player_id=p.id LEFT JOIN event_stats es ON es.player_id=p.id
+        LEFT JOIN clubs c ON c.id=COALESCE(ps.club_id,es.club_id)
+        WHERE ps.player_id IS NOT NULL OR es.player_id IS NOT NULL
+        ORDER BY goals DESC,p.name LIMIT 20""",
+        (season_id,season_id,club_id,club_id,season_id,season_id,club_id,club_id))
     return goals,byseason,outcomes,scorers
 
 

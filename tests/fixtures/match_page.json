@@ -1,0 +1,12 @@
+{
+  "data": [
+    {
+      "id": "mt_synthetic_001",
+      "status": "finished",
+      "utc_date": "2025-08-15T18:30:00Z",
+      "home_team": {"id": "tm_synthetic_home", "name": "Voorbeeld Thuis (synthetisch)"},
+      "away_team": {"id": "tm_synthetic_away", "name": "Voorbeeld Uit (synthetisch)"},
+      "score": {"home": 2, "away": 1}
+    }
+  ]
+}

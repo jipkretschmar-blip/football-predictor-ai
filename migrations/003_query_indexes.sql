@@ -1,0 +1,11 @@
+CREATE INDEX IF NOT EXISTS idx_matches_home_date ON matches(home_club_id,kickoff_utc);
+CREATE INDEX IF NOT EXISTS idx_matches_away_date ON matches(away_club_id,kickoff_utc);
+CREATE INDEX IF NOT EXISTS idx_matches_status_date ON matches(status,kickoff_utc);
+CREATE INDEX IF NOT EXISTS idx_players_name ON players(name);
+CREATE INDEX IF NOT EXISTS idx_players_current_club ON players(current_club_id,name);
+CREATE INDEX IF NOT EXISTS idx_lineups_match_club_role ON lineups(match_id,club_id,role);
+CREATE INDEX IF NOT EXISTS idx_player_match_stats_player_match ON player_match_stats(player_id,match_id);
+CREATE INDEX IF NOT EXISTS idx_match_stats_match_type ON match_stats(match_id,stat_type);
+CREATE INDEX IF NOT EXISTS idx_coverage_scope_checked ON data_coverage(scope_type,scope_id,checked_at);
+CREATE INDEX IF NOT EXISTS idx_import_runs_started ON import_runs(started_at);
+CREATE INDEX IF NOT EXISTS idx_invalid_records_received ON invalid_records(received_at);

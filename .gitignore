@@ -1,4 +1,8 @@
+.env
 .venv/
 __pycache__/
-*.pyc
-.streamlit/secrets.toml
+*.py[cod]
+data/*.sqlite3
+data/*.sqlite3-*
+*.log
+.pytest_cache/

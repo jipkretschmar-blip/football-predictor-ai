@@ -7,13 +7,13 @@ from pathlib import Path
 from src.football_ai.ingestion import (import_clubs, import_lineups, import_match_page,
     import_match_player_stats, import_match_stats, import_player_season_stats,
     import_players, import_season_squad, import_timeline, import_goals_assists,
-    import_substitutions, record_match_data_error)
+    import_substitutions, import_season_squad_memberships, record_match_data_error)
 from src.football_ai.models.legacy_bundesliga import poisson_kans, voorspel
 from src.football_ai.providers.thestatsapi import ProviderError, TheStatsAPI
 from src.football_ai.providers.openligadb import OpenLigaDB, OpenLigaDBError
 from src.football_ai.repositories.database import backup_database, connect, initialize_database
 from src.football_ai.repositories.analytics import (analytics_overview, club_detail, club_list,
-    dashboard_summary, data_center, match_detail, match_list, player_detail, player_list, seasons)
+    club_roster, dashboard_summary, data_center, match_detail, match_list, player_detail, player_list, seasons)
 from src.football_ai.validation import validate_match
 from src.football_ai.services.openligadb_import import import_openligadb_season
 
@@ -98,6 +98,9 @@ class CoreTests(unittest.TestCase):
                 self.assertEqual(len(match_list(con,search="does-not-exist")),0)
                 self.assertEqual(club_list(con,"Voorbeeld").shape[0],2)
                 self.assertEqual(player_list(con,"Ana").iloc[0].goals,2)
+                self.assertIn("shirt_number", player_list(con,"Ana").columns)
+                self.assertEqual(player_list(con,"Ana",club_id=1).shape[0],1)
+                self.assertEqual(player_list(con,season_id=1).iloc[0].appearances,1)
                 history,squad=club_detail(con,1,1)
                 self.assertEqual(len(history),1); self.assertEqual(len(squad),1)
                 profile,per_match,per_season=player_detail(con,1,1)
@@ -116,9 +119,17 @@ class CoreTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             config.DATABASE_PATH=Path(tmp)/"routes.sqlite3"
             app=AppTest.from_file(str(ROOT/"bundesliga_app.py")).run(timeout=30)
-            for page in ["Wedstrijden","Clubs","Spelers","Statistieken","Datacentrum","Voorspelling"]:
+            self.assertEqual(app.radio[0].options,["Home","Clubs & Spelers"])
+            for page in ["Home","Clubs & Spelers"]:
                 app.radio[0].set_value(page).run(timeout=30)
                 self.assertEqual(len(app.exception),0,f"Pagina {page} gaf een exception")
+            app.radio[1].set_value("Spelers").run(timeout=30)
+            self.assertEqual(len(app.exception),0,"Spelersdirectory gaf een exception")
+            app.query_params["admin"]="1"
+            app.run(timeout=30)
+            self.assertIn("Datacentrum",app.radio[0].options)
+            app.radio[0].set_value("Datacentrum").run(timeout=30)
+            self.assertEqual(len(app.exception),0,"Verborgen beheerpagina gaf een exception")
 
     def test_global_search_opens_matching_club(self):
         from streamlit.testing.v1 import AppTest
@@ -137,7 +148,8 @@ class CoreTests(unittest.TestCase):
             next(item for item in app.text_input if item.key=="global_search").set_value("Voorbeeld Thuis").run(timeout=30)
             next(item for item in app.button if item.label=="Open resultaat").click().run(timeout=30)
             self.assertEqual(len(app.exception),0)
-            self.assertEqual(app.radio[0].value,"Clubs")
+            self.assertEqual(app.radio[0].value,"Clubs & Spelers")
+            self.assertEqual(app.radio[1].value,"Clubs")
             opened=next(item for item in app.selectbox if item.key=="club_select")
             self.assertEqual(opened.value[1],"Voorbeeld Thuis (synthetisch)")
 
@@ -156,10 +168,11 @@ class CoreTests(unittest.TestCase):
                 import_lineups(con,1,mid,{"data":{"home":{"starting_xi":[{"player_id":"p1","name":"Synthetic Player One"}],"substitutes":[]},"away":{"starting_xi":[],"substitutes":[]}}})
             config.DATABASE_PATH=path
             app=AppTest.from_file(str(ROOT/"bundesliga_app.py")).run(timeout=30)
-            app.radio[0].set_value("Clubs").run(timeout=30)
-            next(item for item in app.button if item.key=="club_player_button").click().run(timeout=30)
+            app.radio[0].set_value("Clubs & Spelers").run(timeout=30)
+            next(item for item in app.button if item.key=="open_observed_player").click().run(timeout=30)
             self.assertEqual(len(app.exception),0)
-            self.assertEqual(app.radio[0].value,"Spelers")
+            self.assertEqual(app.radio[0].value,"Clubs & Spelers")
+            self.assertEqual(app.radio[1].value,"Spelers")
             self.assertEqual(next(item for item in app.selectbox if item.key=="player_select").value[1],"Synthetic Player One")
 
     def test_complete_documented_import_chain_and_database_readback(self):
@@ -223,6 +236,29 @@ class CoreTests(unittest.TestCase):
                 self.assertEqual(con.execute("SELECT status FROM data_coverage WHERE data_type='lineups'").fetchone()[0],"not_available")
                 self.assertEqual(con.execute("SELECT status FROM data_coverage WHERE data_type='player_match_stats'").fetchone()[0],"not_available")
                 with self.assertRaises(ValueError): import_player_season_stats(con,1,1,{"data":{"player_id":"pl_wrong","scoring":{}}},"pl_expected")
+
+    def test_squad_membership_and_card_stats_upsert_without_duplicate_records(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path=Path(tmp)/"squad.sqlite3"; initialize_database(path)
+            with connect(path) as con:
+                con.execute("INSERT INTO providers(code,name) VALUES('stats','TheStatsAPI')")
+                con.execute("INSERT INTO competitions(provider_id,provider_competition_id,name) VALUES(1,'co','League')")
+                con.execute("INSERT INTO seasons(competition_id,provider_season_id,name,start_year) VALUES(1,'se','Season 2025/26',2025)")
+                con.execute("INSERT INTO clubs(provider_id,provider_team_id,name) VALUES(1,'tm','Synthetic Club')")
+                squad={"data":[{"id":"pl-one","name":"Synthetic Player","position":"MF","date_of_birth":"2001-02-03",
+                    "nationality":"Testland","height_cm":181,"current_team":{"id":"tm","jersey_number":8}}]}
+                first=import_season_squad_memberships(con,1,1,1,squad)
+                second=import_season_squad_memberships(con,1,1,1,squad)
+                self.assertEqual((first["stored"],second["stored"]),(1,1))
+                self.assertEqual(con.execute("SELECT COUNT(*) FROM season_squad_memberships").fetchone()[0],1)
+                self.assertEqual(tuple(con.execute("SELECT height_cm,nationality FROM players").fetchone()),(181.0,"Testland"))
+                stats={"data":{"player_id":"pl-one","player_name":"Synthetic Player","team_id":"tm","appearances":20,
+                    "starts":15,"minutes_played":1200,"scoring":{"goals":4,"assists":3},"discipline":{"yellow_cards":2,"red_cards":1}}}
+                import_player_season_stats(con,1,1,stats,"pl-one")
+                row=con.execute("SELECT appearances,starts,minutes_played,goals,assists,yellow_cards,red_cards FROM player_season_stats").fetchone()
+                self.assertEqual(tuple(row),(20,15,1200,4,3,2,1))
+                roster=club_roster(con,1,1)
+                self.assertEqual((len(roster),roster.iloc[0].shirt_number,roster.iloc[0].goals),(1,8,4))
 
     def test_database_migration_and_reimport_is_idempotent(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -333,8 +369,8 @@ class CoreTests(unittest.TestCase):
             config.DATABASE_PATH = Path(tmp) / "empty.sqlite3"
             app = AppTest.from_file(str(ROOT / "bundesliga_app.py")).run(timeout=30)
             self.assertEqual(len(app.exception), 0)
-            self.assertIn("Dashboard", app.radio[0].options)
-            self.assertIn("Datacentrum", app.radio[0].options)
+            self.assertEqual(app.radio[0].options,["Home","Clubs & Spelers"])
+            self.assertNotIn("Datacentrum", app.radio[0].options)
 
     def test_streamlit_rejects_same_home_and_away_team(self):
         from streamlit.testing.v1 import AppTest
@@ -351,6 +387,7 @@ class CoreTests(unittest.TestCase):
             config.DATABASE_PATH = path
             app = AppTest.from_file(str(ROOT / "bundesliga_app.py")).run(timeout=30)
             self.assertEqual(len(app.exception), 0)
+            app.query_params["admin"]="1"; app.run()
             app.radio[0].set_value("Voorspelling").run()
             home=next(item for item in app.selectbox if item.key=="prediction_home")
             away=next(item for item in app.selectbox if item.key=="prediction_away")
@@ -377,13 +414,21 @@ class CoreTests(unittest.TestCase):
             config.DATABASE_PATH=path
             app=AppTest.from_file(str(ROOT/"bundesliga_app.py")).run(timeout=30)
             self.assertEqual(len(app.exception),0)
-            self.assertIn("Dashboard", app.radio[0].options)
-            app.radio[0].set_value("Wedstrijden").run()
+            self.assertEqual(app.radio[0].options,["Home","Clubs & Spelers"])
+            app.radio[0].set_value("Home").run()
             self.assertEqual(len(app.exception),0)
-            self.assertTrue(any("Wedstrijddetails" in item.value for item in app.markdown))
-            for page in ["Clubs","Spelers","Statistieken","Datacentrum","Voorspelling"]:
+            for page in ["Clubs & Spelers","Home"]:
                 app.radio[0].set_value(page).run(timeout=30)
                 self.assertEqual(len(app.exception),0,f"Gevulde pagina {page} gaf een exception")
+            app.query_params["admin"]="1"; app.run(timeout=30)
+            app.radio[0].set_value("Datacentrum").run(timeout=30)
+            self.assertEqual(len(app.exception),0,"Gevulde beheerpagina gaf een exception")
+            app.radio[0].set_value("Clubs & Spelers").run(timeout=30)
+            app.radio[1].set_value("Spelers").run(timeout=30)
+            search=next(item for item in app.text_input if item.key=="player_search")
+            search.set_value("Synthetic Player One").run(timeout=30)
+            self.assertEqual(len(app.exception),0,"Speler zoeken gaf een exception")
+            self.assertTrue(any("Synthetic Player One" in item.value for item in app.markdown))
 
 
 if __name__ == "__main__":

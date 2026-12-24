@@ -83,13 +83,14 @@ def _player_id(con, provider_id, record, club_id=None):
         raise ValueError("Spelerrecord moet een object zijn")
     provider_player_id = _provider_id(record.get("id", record.get("player_id")), "player_id")
     name = str(record.get("name") or record.get("player_name") or provider_player_id)
-    con.execute("""INSERT INTO players(provider_id,provider_player_id,name,position,date_of_birth,nationality,current_club_id)
-      VALUES(?,?,?,?,?,?,?) ON CONFLICT(provider_id,provider_player_id) DO UPDATE SET
+    con.execute("""INSERT INTO players(provider_id,provider_player_id,name,position,date_of_birth,nationality,current_club_id,height_cm)
+      VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(provider_id,provider_player_id) DO UPDATE SET
       name=excluded.name,position=COALESCE(excluded.position,players.position),
       date_of_birth=COALESCE(excluded.date_of_birth,players.date_of_birth),
       nationality=COALESCE(excluded.nationality,players.nationality),
-      current_club_id=COALESCE(excluded.current_club_id,players.current_club_id)""",
-      (provider_id, provider_player_id, name, record.get("position"), record.get("date_of_birth"), record.get("nationality"), club_id))
+      current_club_id=COALESCE(excluded.current_club_id,players.current_club_id),
+      height_cm=COALESCE(excluded.height_cm,players.height_cm)""",
+      (provider_id, provider_player_id, name, record.get("position"), record.get("date_of_birth"), record.get("nationality"), club_id, record.get("height_cm")))
     return con.execute("SELECT id FROM players WHERE provider_id=? AND provider_player_id=?", (provider_id, provider_player_id)).fetchone()[0]
 
 
@@ -136,6 +137,41 @@ def import_season_squad(con, provider_id, season_id, club_id, response, source="
     record_coverage(con, "season", season_id, "squad_observations", "available" if stored else "empty", stored,
                     "Geobserveerde spelers; geen volledige seizoensselectiegarantie")
     return {"fetched": len(rows), "stored": stored, "complete_roster": False}
+
+
+def import_season_squad_memberships(con, provider_id, season_id, club_id, response, source="provider_squad"):
+    """Store provider-returned roster rows separately from goal/lineup observations.
+
+    This function records the exact response rows and does not infer a complete
+    roster from goals or match lineups. Callers must only use it for an endpoint
+    documented as a squad/roster response.
+    """
+    rows = _data_list(response, "Clubselectie")
+    now = datetime.now(timezone.utc).isoformat()
+    stored = 0
+    for row in rows:
+        if not isinstance(row, dict) or not str(row.get("name") or "").strip():
+            raise ValueError("Elk selectie-record moet een echte naam bevatten")
+        if row.get("id", row.get("player_id")) is None:
+            raise ValueError("Elk selectie-record moet een provider player ID bevatten")
+        club_info = row.get("current_team") if isinstance(row.get("current_team"), dict) else {}
+        player_id = _player_id(con, provider_id, row, club_id)
+        jersey = row.get("jersey_number", club_info.get("jersey_number"))
+        if jersey is not None and (isinstance(jersey, bool) or not isinstance(jersey, int) or jersey < 0):
+            raise ValueError("jersey_number moet een niet-negatief geheel getal of null zijn")
+        height = row.get("height_cm")
+        if height is not None and (isinstance(height, bool) or not isinstance(height, (int, float)) or not 100 <= height <= 250):
+            raise ValueError("height_cm moet een geldige lengte in centimeters of null zijn")
+        con.execute("UPDATE players SET height_cm=COALESCE(?,height_cm) WHERE id=?", (height, player_id))
+        con.execute("""INSERT INTO season_squad_memberships(season_id,club_id,player_id,provider_id,shirt_number,source_updated_at)
+          VALUES(?,?,?,?,?,?) ON CONFLICT(season_id,club_id,player_id) DO UPDATE SET provider_id=excluded.provider_id,
+          shirt_number=excluded.shirt_number,source_updated_at=excluded.source_updated_at""",
+          (season_id, club_id, player_id, provider_id, jersey, now))
+        stored += 1
+    record_coverage(con, "club_season", f"{club_id}:{season_id}", "squad", "available" if stored else "empty",
+                    stored, f"Provider roster response via {source}; opgeslagen rijen {stored}; geen ontbrekende rijen afgeleid")
+    # A non-empty response is not proof that the provider returned every player.
+    return {"fetched": len(rows), "stored": stored, "complete_roster": False, "source": source}
 
 
 def import_lineups(con, provider_id, match_id, response):
@@ -220,14 +256,19 @@ def import_player_season_stats(con, provider_id, season_id, response, expected_p
     player_id = _player_id(con, provider_id, {"id": data.get("player_id"), "name": data.get("player_name")})
     club_id = None
     if data.get("team_id") is not None:
-        club_id = _club_id(con, provider_id, data["team_id"], str(data["team_id"]))
+        existing_club = con.execute("SELECT id FROM clubs WHERE provider_id=? AND provider_team_id=?",
+                                    (provider_id, str(data["team_id"]))).fetchone()
+        club_id = existing_club[0] if existing_club else _club_id(con, provider_id, data["team_id"])
     scoring = data.get("scoring") or {}
-    fields = (data.get("appearances"), data.get("starts"), data.get("minutes_played"), scoring.get("goals"), scoring.get("assists"))
+    discipline = data.get("discipline") or {}
+    fields = (data.get("appearances"), data.get("starts"), data.get("minutes_played"), scoring.get("goals"), scoring.get("assists"),
+              discipline.get("yellow_cards"), discipline.get("red_cards"))
     stats_json = json.dumps(data, ensure_ascii=False, separators=(",", ":"), default=str)
-    con.execute("""INSERT INTO player_season_stats(season_id,player_id,club_id,appearances,starts,minutes_played,goals,assists,stats_json,availability)
-      VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(season_id,player_id) DO UPDATE SET club_id=excluded.club_id,
+    con.execute("""INSERT INTO player_season_stats(season_id,player_id,club_id,appearances,starts,minutes_played,goals,assists,yellow_cards,red_cards,stats_json,availability)
+      VALUES(?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(season_id,player_id) DO UPDATE SET club_id=excluded.club_id,
       appearances=excluded.appearances,starts=excluded.starts,minutes_played=excluded.minutes_played,
-      goals=excluded.goals,assists=excluded.assists,stats_json=excluded.stats_json,availability='available'""",
+      goals=excluded.goals,assists=excluded.assists,yellow_cards=excluded.yellow_cards,red_cards=excluded.red_cards,
+      stats_json=excluded.stats_json,availability='available'""",
       (season_id, player_id, club_id, *fields, stats_json, "available"))
     _observe_season_player(con, season_id, club_id, player_id, "player_season_stats") if club_id is not None else None
     record_coverage(con, "player", player_id, f"season_stats:{season_id}", "available", 1)

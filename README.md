@@ -29,13 +29,14 @@ streamlit run bundesliga_app.py
 
 ## Interface
 
-- **Dashboard:** aantallen seizoenen, clubs, spelers, wedstrijden en statistiekrecords, met seizoensgrafieken en recente wedstrijden.
-- **Wedstrijden:** filter op seizoen, club, status en datum; doorzoek clubnamen en open opstellingen, uitslagen, goals, timeline en beschikbare wedstrijd-/spelersstatistieken.
-- **Clubs:** filter en open historie, goals voor/tegen binnen de gekozen periode en spelers die aan de club zijn gekoppeld.
-- **Spelers:** zoek spelers, filter seizoensstatistieken en bekijk minuten, goals, assists en wedstrijdhistorie waar die gegevens bestaan.
-- **Statistieken:** goals per club, seizoenstotalen, uitslagen en beschikbare spelersstatistieken.
-- **Datacentrum:** aantallen per seizoen, coverage-statussen, importruns en fouten. De gebruiker kan hier expliciet één Bundesliga-seizoen via OpenLigaDB ophalen; de app downloadt niets automatisch bij starten.
-- **Voorspelling:** gebruikt de behouden bestaande functies `bouw_model()`, `poisson_kans()` en `voorspel()`.
+De bezoekersnavigatie heeft twee pagina's:
+
+- **Home:** kies seizoen, thuisclub en uitclub; bekijk de bestaande voorspelling, onderlinge historische wedstrijden en aankomende Bundesliga-wedstrijden.
+- **Clubs & Spelers:** zoek clubs, bekijk hun wedstrijdhistorie en eventuele geïmporteerde seizoensselectieregels; zoek/filter spelers en open een profiel met uitsluitend beschikbare databasegegevens.
+
+Technische beheerpagina's (Statistieken, Voorspelling en Datacentrum) blijven behouden en zijn alleen zichtbaar met `?admin=1`. Deze route is verborgen voor bezoekers, maar is **geen beveiligde login**. De Datacentrum-pagina behoudt de expliciete OpenLigaDB-import; niets wordt automatisch gedownload bij starten.
+
+De bestaande functies `bouw_model()`, `poisson_kans()` en `voorspel()` blijven behouden. Spelersinformatie ontbreekt waar er geen betrouwbare brondata is; geobserveerde doelpuntenmakers worden niet als volledige selectie gepresenteerd.
 
 De huisstijl gebruikt lokale CSS en standaard Streamlit-componenten. Logo’s en profielbeelden zijn niet getoond omdat gebruiksrechten niet zijn bevestigd. De layout past zich aan smallere schermen aan; tabellen kunnen horizontaal scrollen.
 
@@ -55,13 +56,13 @@ data/                             Lokale SQLite-database
 
 ## Database
 
-`migrations/001_initial.sql` maakt provider, competitie, seizoen, club, speler, wedstrijd, opstelling, spelersstatistieken, goal-/assist-events, wissels, wedstrijdstatistieken, coverage, importruns en quarantaine aan. `002_detailed_import.sql` voegt seizoenswaarnemingen en timeline-events toe; `004_goal_club.sql` koppelt doelpunten aan de bronclub.
+`migrations/001_initial.sql` maakt provider, competitie, seizoen, club, speler, wedstrijd, opstelling, spelersstatistieken, goal-/assist-events, wissels, wedstrijdstatistieken, coverage, importruns en quarantaine aan. `002_detailed_import.sql` voegt seizoenswaarnemingen en timeline-events toe; `004_goal_club.sql` koppelt doelpunten aan de bronclub; `005_player_rosters.sql` voegt lengte, kaarten en seizoensselectiekoppelingen toe.
 
 Provider-ID’s worden als tekst bewaard. Unieke constraints ondersteunen herhaalde imports. `NULL` blijft onderscheiden van nul. De querylaag gebruikt parameters voor zoek- en filterwaarden. De applicatie haalt bij openen geen externe gegevens op. Een herhaalde OpenLigaDB-import wordt zes uur hergebruikt; een expliciete verversing kan in Datacentrum worden aangevinkt.
 
 ## Echte data importeren
 
-Open **Datacentrum**, kies een Bundesliga-seizoen-startjaar en klik **Importeer Bundesliga**. Dit maakt één GET-verzoek naar OpenLigaDB voor die jaargang. Importeren is opt-in; het dashboard doet geen downloads op de achtergrond. Fixtures en uitslagen worden op provider-ID bijgewerkt in plaats van gedupliceerd. Beschikbare goal events worden opgeslagen; spelers verschijnen alleen wanneer ze als doelpuntenmaker in de bron voorkomen. Het Datacentrum registreert ontbrekende opstellingen, minuten, assists en uitgebreide statistieken expliciet als niet beschikbaar.
+Open **Datacentrum** via `?admin=1`, kies een Bundesliga-seizoen-startjaar en klik **Importeer Bundesliga**. Dit maakt één GET-verzoek naar OpenLigaDB voor die jaargang. Importeren is opt-in; de app doet geen downloads op de achtergrond. Fixtures en uitslagen worden op provider-ID bijgewerkt in plaats van gedupliceerd. Beschikbare goal events worden opgeslagen; spelers verschijnen alleen wanneer ze als doelpuntenmaker in de bron voorkomen. Ontbrekende opstellingen, minuten, assists en uitgebreide statistieken blijven niet beschikbaar.
 
 OpenLigaDB publiceert de sportdata onder **ODbL 1.0**, ook voor commercieel gebruik, met verplichte bronvermelding. Bij publieke herdistributie van een gewijzigde database geldt share-alike. De API is momenteel gratis en zonder registratie; de aanbieder vraagt om weinig verzoeken, lokaal cachen en exponentiële backoff bij storingen. De data is community-invoer zonder volledigheids- of nauwkeurigheidsgarantie. Clubnamen, logo’s en externe afbeeldingen vallen niet onder de ODbL; deze app laadt geen logo’s. Bronvermelding staat in Datacentrum.
 

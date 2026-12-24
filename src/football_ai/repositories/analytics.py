@@ -48,7 +48,7 @@ def match_list(con, season_id=None, club_id=None, status=None, search=None, date
       JOIN competitions c ON c.id=s.competition_id"""+where+" ORDER BY m.kickoff_utc DESC,m.id DESC", params)
 
 
-def club_list(con, search=None):
+def club_list(con, search=None, season_id=None):
     term=f"%{search.strip()}%" if search and search.strip() else None
     return _frame(con, """SELECT c.id,c.name,c.country,
       COUNT(DISTINCT m.id) AS matches,
@@ -57,23 +57,82 @@ def club_list(con, search=None):
       SUM(CASE WHEN m.status='finished' AND m.home_club_id=c.id THEN COALESCE(m.away_score,0)
                WHEN m.status='finished' AND m.away_club_id=c.id THEN COALESCE(m.home_score,0) ELSE 0 END) AS goals_against
       FROM clubs c LEFT JOIN matches m ON m.home_club_id=c.id OR m.away_club_id=c.id
-      WHERE (? IS NULL OR c.name LIKE ?) GROUP BY c.id ORDER BY c.name""", (term,term))
+      WHERE (? IS NULL OR c.name LIKE ?) AND (? IS NULL OR EXISTS(
+        SELECT 1 FROM matches sm WHERE sm.season_id=? AND (sm.home_club_id=c.id OR sm.away_club_id=c.id)))
+      GROUP BY c.id ORDER BY c.name""", (term,term,season_id,season_id))
 
 
-def player_list(con, search=None, club_id=None):
+def player_list(con, search=None, club_id=None, position=None, season_id=None):
     term=f"%{search.strip()}%" if search and search.strip() else None
-    return _frame(con, """SELECT p.id,p.name,p.position,COALESCE(c.name,
-      (SELECT c2.name FROM season_squad_observations o2 JOIN clubs c2 ON c2.id=o2.club_id
-       WHERE o2.player_id=p.id ORDER BY o2.last_observed_at DESC LIMIT 1)) AS club,p.current_club_id,
-      CASE WHEN COUNT(DISTINCT pms.match_id)=0 THEN NULL ELSE COUNT(DISTINCT pms.match_id) END AS appearances,
-      SUM(pms.minutes_played) AS minutes,
-      COALESCE(SUM(pms.goals),(SELECT CASE WHEN COUNT(*)=0 THEN NULL ELSE SUM(CASE WHEN ga.event_type='own_goal' THEN 0 ELSE 1 END) END
-       FROM goals_assists ga WHERE ga.scorer_id=p.id)) AS goals,
-      SUM(pms.assists) AS assists
-      FROM players p LEFT JOIN clubs c ON c.id=p.current_club_id
-      LEFT JOIN player_match_stats pms ON pms.player_id=p.id
-      WHERE (? IS NULL OR p.name LIKE ?) AND (? IS NULL OR p.current_club_id=?)
-      GROUP BY p.id ORDER BY p.name""", (term,term,club_id,club_id))
+    # Keep events/statistics scoped by season in their own subqueries. A goal event
+    # is evidence of a scorer, never evidence of a full squad or an appearance count.
+    return _frame(con, """WITH stats AS (
+        SELECT pms.player_id,COUNT(DISTINCT pms.match_id) AS appearances,
+          SUM(pms.minutes_played) AS minutes,SUM(pms.goals) AS goals,SUM(pms.assists) AS assists
+        FROM player_match_stats pms JOIN matches m ON m.id=pms.match_id
+        WHERE (? IS NULL OR m.season_id=?) GROUP BY pms.player_id
+      ), events AS (
+        SELECT ga.scorer_id AS player_id,
+          SUM(CASE WHEN ga.event_type='own_goal' THEN 0 ELSE 1 END) AS goals
+        FROM goals_assists ga JOIN matches m ON m.id=ga.match_id
+        WHERE ga.scorer_id IS NOT NULL AND (? IS NULL OR m.season_id=?) GROUP BY ga.scorer_id
+      ), season_stats AS (
+        SELECT player_id,appearances,starts,minutes_played,goals,assists,yellow_cards,red_cards
+        FROM player_season_stats WHERE (? IS NOT NULL AND season_id=?)
+      ), observed_club AS (
+        SELECT o.player_id,o.club_id,MAX(o.last_observed_at) AS observed_at
+        FROM season_squad_observations o JOIN seasons s ON s.id=o.season_id
+        WHERE (? IS NULL OR s.id=?) GROUP BY o.player_id,o.club_id
+      ), roster AS (
+        SELECT sm.player_id,sm.club_id,sm.shirt_number,s.name AS roster_season
+        FROM season_squad_memberships sm JOIN seasons s ON s.id=sm.season_id
+        WHERE (? IS NOT NULL AND sm.season_id=?) OR
+          (? IS NULL AND s.start_year=(SELECT MAX(s2.start_year) FROM season_squad_memberships sm2
+            JOIN seasons s2 ON s2.id=sm2.season_id WHERE sm2.player_id=sm.player_id))
+      ), shirt AS (
+        SELECT l.player_id,l.shirt_number FROM lineups l JOIN matches m ON m.id=l.match_id
+        WHERE l.shirt_number IS NOT NULL AND (? IS NULL OR m.season_id=?)
+          AND l.id=(SELECT l2.id FROM lineups l2 JOIN matches m2 ON m2.id=l2.match_id
+            WHERE l2.player_id=l.player_id AND l2.shirt_number IS NOT NULL
+              AND (? IS NULL OR m2.season_id=?) ORDER BY m2.kickoff_utc DESC,l2.id DESC LIMIT 1)
+      )
+      SELECT p.id,p.name,p.position,p.date_of_birth,p.nationality,p.height_cm,
+        COALESCE(roster.club_id,p.current_club_id,oc.club_id) AS club_id,
+        COALESCE(rc.name,c.name,ocname.name) AS club,
+        CASE WHEN roster.player_id IS NOT NULL THEN 'Seizoensselectie · '||roster.roster_season
+          WHEN oc.player_id IS NOT NULL THEN 'Waargenomen bij doelpunt' WHEN p.current_club_id IS NOT NULL THEN 'Clubkoppeling' END AS club_source,
+        COALESCE(roster.shirt_number,sh.shirt_number) AS shirt_number,COALESCE(ss.appearances,st.appearances) AS appearances,
+        COALESCE(ss.minutes_played,st.minutes) AS minutes,COALESCE(ss.goals,st.goals,ev.goals) AS goals,
+        COALESCE(ss.assists,st.assists) AS assists,ss.yellow_cards,ss.red_cards,
+        COALESCE(ss.starts,(SELECT SUM(CASE WHEN l.role='starter' THEN 1 ELSE 0 END) FROM lineups l
+           JOIN matches m ON m.id=l.match_id WHERE l.player_id=p.id AND (? IS NULL OR m.season_id=?))) AS starts,
+        (SELECT SUM(CASE WHEN l.role='substitute' THEN 1 ELSE 0 END) FROM lineups l
+           JOIN matches m ON m.id=l.match_id WHERE l.player_id=p.id AND (? IS NULL OR m.season_id=?)) AS bench_selections,
+        (SELECT CASE WHEN COUNT(*)=0 THEN NULL ELSE COUNT(*) END FROM substitutions su
+           JOIN matches m ON m.id=su.match_id WHERE su.player_on_id=p.id AND (? IS NULL OR m.season_id=?)) AS substitute_appearances
+      FROM players p LEFT JOIN stats st ON st.player_id=p.id LEFT JOIN events ev ON ev.player_id=p.id
+      LEFT JOIN season_stats ss ON ss.player_id=p.id
+      LEFT JOIN roster ON roster.player_id=p.id
+      LEFT JOIN observed_club oc ON oc.player_id=p.id AND oc.observed_at=(SELECT MAX(oc2.observed_at) FROM observed_club oc2 WHERE oc2.player_id=p.id)
+      LEFT JOIN clubs rc ON rc.id=roster.club_id LEFT JOIN clubs c ON c.id=p.current_club_id LEFT JOIN clubs ocname ON ocname.id=oc.club_id
+      LEFT JOIN shirt sh ON sh.player_id=p.id
+      WHERE (? IS NULL OR p.name LIKE ?) AND (? IS NULL OR COALESCE(roster.club_id,p.current_club_id,oc.club_id)=?)
+        AND (? IS NULL OR p.position=?)
+      GROUP BY p.id ORDER BY p.name""",
+      (season_id,season_id,season_id,season_id,season_id,season_id,season_id,season_id,
+       season_id,season_id,season_id,season_id,season_id,season_id,season_id,season_id,season_id,season_id,season_id,season_id,season_id,
+       term,term,club_id,club_id,position,position))
+
+
+def club_roster(con, club_id, season_id):
+    """Only return rows imported from the provider's documented squad endpoint."""
+    return _frame(con, """SELECT p.id,p.name,p.position,p.date_of_birth,p.nationality,p.height_cm,
+      sm.shirt_number,s.name AS season,ps.appearances,ps.starts,ps.minutes_played,ps.goals,ps.assists,
+      ps.yellow_cards,ps.red_cards
+      FROM season_squad_memberships sm JOIN players p ON p.id=sm.player_id
+      JOIN seasons s ON s.id=sm.season_id LEFT JOIN player_season_stats ps
+        ON ps.player_id=p.id AND ps.season_id=sm.season_id
+      WHERE sm.club_id=? AND sm.season_id=? ORDER BY p.name""",(int(club_id),int(season_id)))
 
 
 def club_detail(con, club_id, season_id=None):
@@ -92,7 +151,7 @@ def club_detail(con, club_id, season_id=None):
 
 
 def player_detail(con, player_id, season_id=None):
-    profile=_frame(con,"""SELECT p.id,p.name,p.position,p.date_of_birth,p.nationality,c.name AS club
+    profile=_frame(con,"""SELECT p.id,p.name,p.position,p.date_of_birth,p.nationality,p.height_cm,c.name AS club
       FROM players p LEFT JOIN clubs c ON c.id=p.current_club_id WHERE p.id=?""",(int(player_id),))
     args=[int(player_id)]; extra=""
     if season_id is not None:
@@ -101,7 +160,8 @@ def player_detail(con, player_id, season_id=None):
       pms.minutes_played,pms.rating,pms.goals,pms.assists,pms.availability,s.name AS season
       FROM player_match_stats pms JOIN matches m ON m.id=pms.match_id JOIN seasons s ON s.id=m.season_id
       WHERE pms.player_id=?"""+extra+" ORDER BY m.kickoff_utc DESC",args)
-    season_rows=_frame(con,"""SELECT s.name AS season,ps.appearances,ps.starts,ps.minutes_played,ps.goals,ps.assists,ps.availability
+    season_rows=_frame(con,"""SELECT s.name AS season,ps.appearances,ps.starts,ps.minutes_played,ps.goals,ps.assists,
+      ps.yellow_cards,ps.red_cards,ps.availability
       FROM player_season_stats ps JOIN seasons s ON s.id=ps.season_id WHERE ps.player_id=?
       AND (? IS NULL OR ps.season_id=?) ORDER BY s.start_year DESC""",(int(player_id),season_id,season_id))
     return profile,match_rows,season_rows
